@@ -1,0 +1,8 @@
+{
+  "comparator_output": 15,
+  "description": {
+    "translate": "jukebox_song.bilidisc.silent"
+  },
+  "length_in_seconds": 86400.0,
+  "sound_event": "minecraft:intentionally_empty"
+}

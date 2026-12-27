@@ -1,0 +1,28 @@
+# Gradle / build outputs
+.gradle/
+build/
+out/
+
+# Local game run directory
+run/
+
+# Local prototypes, screenshots and sample audio
+spike/
+
+# Logs and temporary test files
+*.log
+fake-slow-*
+*.hprof
+
+# IDE files
+.idea/
+.vscode/
+*.iml
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local vanilla override test files, not part of the mod
+/assets/
+/data/
