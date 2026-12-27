@@ -5,7 +5,7 @@
   "name": "BiliDisc",
   "description": "A blank disc that records a Bilibili video page and plays its audio from a vanilla jukebox.",
   "authors": ["Colin_101"],
-  "license": "MIT",
+  "license": "MITNC-1.1",
   "environment": "*",
   "entrypoints": {
     "main": ["com.colin101.bilidisc.BiliDisc"],
