@@ -59,12 +59,6 @@ public final class ClientAudioManager {
 
     private static final Map<UUID, Playback> PLAYBACKS = new ConcurrentHashMap<>();
 
-    /**
-     * Cache key → "is this an AAC-LC stream". Populated from the DASH metadata when we download and by
-     * decoding a single frame when we inherit a cache file from an earlier process.
-     */
-    private static final Map<String, Boolean> KNOWN_AAC_LC = new ConcurrentHashMap<>();
-
     private static final AtomicInteger THREAD_SEQUENCE = new AtomicInteger();
 
     /** Serialises start/stop bookkeeping only; never held while decoding. */
@@ -223,16 +217,6 @@ public final class ClientAudioManager {
 
     // ------------------------------------------------------------------ codec bookkeeping
 
-    static Boolean knownCodec(String cacheKey) {
-        return cacheKey == null ? null : KNOWN_AAC_LC.get(cacheKey);
-    }
-
-    static void rememberCodec(String cacheKey, boolean aacLc) {
-        if (cacheKey != null && !cacheKey.isEmpty()) {
-            KNOWN_AAC_LC.put(cacheKey, aacLc);
-        }
-    }
-
     /** {@code ffmpeg -version} is launched once per process; failure means "no ffmpeg fallback". */
     static boolean isFfmpegAvailable() {
         Boolean cached = ffmpegAvailable;
@@ -246,7 +230,7 @@ public final class ClientAudioManager {
             available = false;
         }
         if (!available) {
-            BiliDisc.LOGGER.warn("ffmpeg was not found on PATH; HE-AAC streams cannot be decoded");
+            BiliDisc.LOGGER.warn("ffmpeg was not found on PATH; unsupported AAC profiles cannot be decoded");
         }
         ffmpegAvailable = available;
         return available;

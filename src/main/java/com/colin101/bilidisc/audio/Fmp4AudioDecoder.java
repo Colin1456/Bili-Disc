@@ -1,8 +1,8 @@
 package com.colin101.bilidisc.audio;
 
-import org.jcodec.codecs.aac.AACDecoder;
-import org.jcodec.common.AudioFormat;
-import org.jcodec.common.model.AudioBuffer;
+import net.sourceforge.jaad.aac.Decoder;
+import net.sourceforge.jaad.aac.DecoderConfig;
+import net.sourceforge.jaad.aac.Receiver;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -15,9 +15,10 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Pure-Java decoder for fragmented MP4 (fMP4) audio as served by Bilibili (ftyp/moov/moof/mdat, raw AAC-LC).
- * Parsing walks boxes generically; it never relies on fixed offsets. AAC frames are decoded one sample at a
- * time with JCodec and the AudioSpecificConfig is always read from the esds box.
+ * Pure-Java decoder for fragmented MP4 (fMP4) audio as served by Bilibili (ftyp/moov/moof/mdat,
+ * raw AAC-LC or HE-AAC). Parsing walks boxes generically; it never relies on fixed offsets. AAC
+ * frames are decoded one sample at a time with JAAD and the AudioSpecificConfig is always read
+ * from the esds box.
  *
  * <p>All methods are stateless and thread-safe: each call opens its own file channel and decoder.</p>
  */
@@ -55,9 +56,9 @@ public final class Fmp4AudioDecoder {
     }
 
     /**
-     * Streams every AAC sample of {@code file} through JCodec and writes 16-bit little-endian signed
+     * Streams every AAC sample of {@code file} through JAAD and writes 16-bit little-endian signed
      * interleaved PCM to {@code sink}. The first {@code skipMs} milliseconds of PCM are dropped before
-     * anything is written. PCM is never buffered as a whole: one sample (one AAC frame) is decoded at a time.
+     * anything is written. PCM is never buffered as a whole: one AAC frame is decoded at a time.
      */
     public static void decode(Path file, long skipMs, PcmSink sink) throws IOException {
         if (file == null) {
@@ -72,17 +73,26 @@ public final class Fmp4AudioDecoder {
             Init init = readInit(ch, fileSize, name);
             AudioFormatInfo format = new AudioFormatInfo(init.sampleRate, init.channels, 16, false, 0);
 
-            AACDecoder decoder;
+            Decoder decoder;
             try {
-                decoder = new AACDecoder(ByteBuffer.wrap(init.asc));
+                decoder = Decoder.create(init.asc);
             } catch (Exception e) {
                 throw new AudioDecodeException(
-                        "Cannot create JCodec AAC decoder from AudioSpecificConfig " + hex(init.asc) + " in " + name, e);
+                        "Cannot create JAAD AAC decoder from AudioSpecificConfig " + hex(init.asc) + " in " + name, e);
+            }
+            DecoderConfig config = decoder.getConfig();
+            if (config != null) {
+                if (config.getOutputFrequency() != null && config.getOutputFrequency().getFrequency() > 0) {
+                    format = new AudioFormatInfo(config.getOutputFrequency().getFrequency(), format.channels(),
+                            16, false, 0);
+                }
+                if (config.getChannelCount() > 0) {
+                    format = new AudioFormatInfo(format.sampleRate(), config.getChannelCount(), 16, false, 0);
+                }
             }
 
             long skipBytes = skipMs <= 0 ? 0 : scaledSkipBytes(skipMs, format.bytesPerSecond());
-            long remainingSkip = skipBytes;
-            long writtenBytes = 0;
+            PcmReceiver receiver = new PcmReceiver(sink, format, skipBytes);
             long frameIndex = 0;
             long moofIndex = 0;
 
@@ -112,61 +122,22 @@ public final class Fmp4AudioDecoder {
                         }
                         ByteBuffer frame = readAt(ch, offset, size);
                         frame = stripAdtsHeader(frame);
+                        byte[] aacFrame = new byte[frame.remaining()];
+                        frame.duplicate().get(aacFrame);
 
-                        AudioBuffer audio;
                         try {
-                            audio = decoder.decodeFrame(frame, null);
+                            decoder.decodeFrame(aacFrame, receiver);
+                        } catch (DecodeFailure e) {
+                            throw decodeFailure(e, frameIndex, moofIndex, offset, size, name);
+                        } catch (RuntimeException e) {
+                            throw e;
                         } catch (Exception e) {
                             throw new AudioDecodeException(
                                     "Failed to decode AAC frame #" + frameIndex + " (moof #" + moofIndex
                                             + ", fileOffset=" + offset + ", size=" + size + ") in " + name + ": " + e, e);
                         }
-                        if (audio == null) {
-                            throw new AudioDecodeException(
-                                    "JCodec returned no audio for frame #" + frameIndex + " (fileOffset=" + offset
-                                            + ", size=" + size + ") in " + name);
-                        }
-                        AudioFormat decoded = audio.getFormat();
-                        if (decoded == null || decoded.getSampleRate() != format.sampleRate()
-                                || decoded.getChannels() != format.channels()
-                                || decoded.getSampleSizeInBits() != format.bitsPerSample()
-                                || decoded.isBigEndian() != format.bigEndian()) {
-                            throw new AudioDecodeException(
-                                    "AAC frame #" + frameIndex + " decoded as " + describe(decoded)
-                                            + " but the stream metadata says " + describe(format) + " (moof #"
-                                            + moofIndex + ", fileOffset=" + offset + ", size=" + size + ") in " + name);
-                        }
-                        ByteBuffer pcm = audio.getData();
-                        if (pcm == null) {
-                            throw new AudioDecodeException(
-                                    "JCodec returned no PCM data for frame #" + frameIndex + " (fileOffset=" + offset
-                                            + ", size=" + size + ") in " + name);
-                        }
-                        ByteBuffer view = pcm.duplicate();
-                        int length = view.remaining();
-                        if (length <= 0) {
-                            continue;
-                        }
-                        if (view.hasArray()) {
-                            byte[] array = view.array();
-                            int arrayOffset = view.arrayOffset() + view.position();
-                            int drop = remainingSkip > 0 ? (int) Math.min(remainingSkip, (long) length) : 0;
-                            remainingSkip -= drop;
-                            int toWrite = length - drop;
-                            if (toWrite > 0) {
-                                sink.write(array, arrayOffset + drop, toWrite);
-                                writtenBytes += toWrite;
-                            }
-                        } else {
-                            byte[] copy = new byte[length];
-                            view.get(copy);
-                            int drop = remainingSkip > 0 ? (int) Math.min(remainingSkip, (long) length) : 0;
-                            remainingSkip -= drop;
-                            int toWrite = length - drop;
-                            if (toWrite > 0) {
-                                sink.write(copy, drop, toWrite);
-                                writtenBytes += toWrite;
-                            }
+                        if (receiver.failure() != null) {
+                            throw decodeFailure(receiver.failure(), frameIndex, moofIndex, offset, size, name);
                         }
                     }
                     moofIndex++;
@@ -174,6 +145,17 @@ public final class Fmp4AudioDecoder {
                 pos = box.end();
             }
         }
+    }
+
+    private static IOException decodeFailure(DecodeFailure failure, long frameIndex, long moofIndex,
+            long offset, int size, String name) {
+        Throwable cause = failure.getCause();
+        if (cause instanceof IOException io) {
+            return io;
+        }
+        return new AudioDecodeException(
+                "Failed to decode AAC frame #" + frameIndex + " (moof #" + moofIndex
+                        + ", fileOffset=" + offset + ", size=" + size + ") in " + name + ": " + cause, cause);
     }
 
     private static long scaledSkipBytes(long skipMs, long bytesPerSecond) {
@@ -563,6 +545,17 @@ public final class Fmp4AudioDecoder {
 
     /** Derives the output rate/channel count from the AudioSpecificConfig, overriding the mp4a defaults. */
     private static void applyAsc(Trak trak, String name) throws IOException {
+        try {
+            DecoderConfig config = Decoder.create(trak.asc).getConfig();
+            if (config != null && config.getOutputFrequency() != null
+                    && config.getOutputFrequency().getFrequency() > 0 && config.getChannelCount() > 0) {
+                trak.sampleRate = config.getOutputFrequency().getFrequency();
+                trak.channels = config.getChannelCount();
+                return;
+            }
+        } catch (Exception e) {
+            // Fall through to the manual parser for metadata when JAAD rejects the config.
+        }
         BitReader bits = new BitReader(trak.asc);
         int aot = bits.read(5);
         if (aot == 31) {
@@ -922,14 +915,6 @@ public final class Fmp4AudioDecoder {
         return sb.toString();
     }
 
-    private static String describe(AudioFormat format) {
-        if (format == null) {
-            return "<null format>";
-        }
-        return format.getSampleRate() + "Hz/" + format.getChannels() + "ch/" + format.getSampleSizeInBits()
-                + "bit/" + (format.isBigEndian() ? "BE" : "LE");
-    }
-
     private static String describe(AudioFormatInfo format) {
         return format.sampleRate() + "Hz/" + format.channels() + "ch/" + format.bitsPerSample()
                 + "bit/" + (format.bigEndian() ? "BE" : "LE");
@@ -1011,6 +996,74 @@ public final class Fmp4AudioDecoder {
         int channels;
         byte[] asc;
         final Map<Integer, Trex> trex = new HashMap<>();
+    }
+
+    private static final class PcmReceiver implements Receiver {
+        private final PcmSink sink;
+        private final AudioFormatInfo format;
+        private long remainingSkip;
+        private DecodeFailure failure;
+
+        PcmReceiver(PcmSink sink, AudioFormatInfo format, long skipBytes) {
+            this.sink = sink;
+            this.format = format;
+            this.remainingSkip = skipBytes;
+        }
+
+        @Override
+        public void accept(List<float[]> channels, int sampleLength, int sampleRate) {
+            if (failure != null) {
+                throw failure;
+            }
+            try {
+                if (sampleRate != format.sampleRate() || channels.size() != format.channels()) {
+                    throw new AudioDecodeException("AAC decoder produced " + sampleRate + "Hz/" + channels.size()
+                            + "ch but the stream metadata says " + format.sampleRate() + "Hz/" + format.channels() + "ch");
+                }
+                if (sampleLength <= 0) {
+                    return;
+                }
+                int channelCount = channels.size();
+                byte[] pcm = new byte[sampleLength * channelCount * 2];
+                int p = 0;
+                for (int i = 0; i < sampleLength; i++) {
+                    for (float[] channel : channels) {
+                        float value = i < channel.length ? channel[i] : 0.0f;
+                        // JAAD's Receiver contract is already 16-bit PCM in float form (see
+                        // net.sourceforge.jaad.SampleBuffer.accept: Math.round(s), no scaling).
+                        int sample = Math.round(value);
+                        if (sample > Short.MAX_VALUE) {
+                            sample = Short.MAX_VALUE;
+                        } else if (sample < Short.MIN_VALUE) {
+                            sample = Short.MIN_VALUE;
+                        }
+                        pcm[p++] = (byte) sample;
+                        pcm[p++] = (byte) (sample >> 8);
+                    }
+                }
+                int drop = remainingSkip > 0 ? (int) Math.min(remainingSkip, (long) pcm.length) : 0;
+                remainingSkip -= drop;
+                int toWrite = pcm.length - drop;
+                if (toWrite > 0) {
+                    sink.write(pcm, drop, toWrite);
+                }
+            } catch (IOException e) {
+                failure = new DecodeFailure(e);
+                throw failure;
+            }
+        }
+
+        DecodeFailure failure() {
+            return failure;
+        }
+    }
+
+    private static final class DecodeFailure extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        DecodeFailure(Throwable cause) {
+            super(cause);
+        }
     }
 
     private static final class BitReader {

@@ -11,6 +11,8 @@ custom music disc and plays its audio from a vanilla jukebox.
 - Play the recorded disc in a vanilla jukebox; nearby players hear the audio.
 - Recorded discs keep the original video title and page as a tooltip.
 - Optional Bilibili cookie for higher-quality audio; the cookie is never required.
+- Pure-Java AAC-LC and HE-AAC decoding with JAAD; ffmpeg is only an optional fallback for
+  unsupported AAC profiles.
 - Client settings for audio quality, prefetch, HUD, cache size and volume.
 - Server settings for playback range, duration limit and recording/clearing permission.
 - Optional [Mod Menu](https://modrinth.com/mod/modmenu) integration for the settings screen.
@@ -86,6 +88,8 @@ maximum recording duration and whether recording/clearing requires operator perm
 - Playback is not streamed: the client downloads and decodes the complete audio before
   playing. The first uncached playback may miss the beginning while it downloads.
 - Audio availability and quality depend on Bilibili, the account and the region.
+- AAC-LC and HE-AAC streams are decoded in pure Java. A stream whose AAC profile is
+  unsupported by JAAD needs `ffmpeg` on `PATH`; without it, that stream cannot be played.
 - Comparator output is not an exact match for the real song length.
 - Multi-account cookies and automatic browser-cookie import are not supported.
 

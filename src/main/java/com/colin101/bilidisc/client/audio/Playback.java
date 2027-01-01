@@ -294,7 +294,6 @@ final class Playback implements Runnable {
                         this.totalBytes = total;
                     });
             committed = cache.commit(temp, this.cacheKey);
-            ClientAudioManager.rememberCodec(this.cacheKey, stream.isAacLc());
             markCached(committed);
             cache.enforceLimit(committed);
         } finally {
@@ -326,11 +325,12 @@ final class Playback implements Runnable {
     // ------------------------------------------------------------------ decode / play
 
     private void play(Path file, AudioFormatInfo info) throws IOException, InterruptedException, LineUnavailableException {
-        boolean jcodec = useJCodec(file);
-        if (!jcodec && !ClientAudioManager.isFfmpegAvailable()) {
-            BiliDisc.LOGGER.error("Cannot play session {} ({}): the stream is not AAC-LC and ffmpeg was not found on PATH",
+        boolean pureJava = supportsPureJava(file);
+        if (!pureJava && !ClientAudioManager.isFfmpegAvailable()) {
+            BiliDisc.LOGGER.error(
+                    "Cannot play session {} ({}): the stream's AAC profile is unsupported and ffmpeg was not found on PATH",
                     sessionId, describe());
-            ClientAudioManager.notifyPlayer("Cannot play this audio: ffmpeg is required for this stream");
+            ClientAudioManager.notifyPlayer("Cannot play this audio: unsupported AAC profile and ffmpeg was not found");
             return;
         }
         throwIfStopped();
@@ -344,12 +344,12 @@ final class Playback implements Runnable {
             }
             BiliDisc.LOGGER.debug("Playing session {} ({}) at offset {}ms ({}Hz {}ch {}bit bigEndian={} via {})",
                     sessionId, describe(), offsetMs, info.sampleRate(), info.channels(), info.bitsPerSample(),
-                    info.bigEndian(), jcodec ? "jcodec" : "ffmpeg");
+                    info.bigEndian(), pureJava ? "jaad" : "ffmpeg");
             opened.start();
             this.playStartedNanos = System.nanoTime();
             this.phase = PlaybackPhase.PLAYING;
             PcmSink sink = new GainSink(opened);
-            if (jcodec) {
+            if (pureJava) {
                 Fmp4AudioDecoder.decode(file, offsetMs, sink);
             } else {
                 FfmpegAudioDecoder.decode(file, offsetMs, sink, ClientAudioManager.FFMPEG, info);
@@ -364,20 +364,10 @@ final class Playback implements Runnable {
     }
 
     /**
-     * JCodec handles AAC-LC only. Downloaded streams tell us which codec they are; a file that was
-     * already in the cache from an earlier process does not, so decode one frame to find out.
+     * JAAD handles AAC-LC and HE-AAC. Try the first frame with the pure-Java path; an unsupported
+     * profile (or a decode failure) falls back to ffmpeg when it is available.
      */
-    private boolean useJCodec(Path file) {
-        Boolean known = ClientAudioManager.knownCodec(cacheKey);
-        if (known != null) {
-            return known;
-        }
-        boolean aacLc = sniffAacLc(file);
-        ClientAudioManager.rememberCodec(cacheKey, aacLc);
-        return aacLc;
-    }
-
-    private static boolean sniffAacLc(Path file) {
+    private static boolean supportsPureJava(Path file) {
         FirstFrameSink sink = new FirstFrameSink();
         try {
             Fmp4AudioDecoder.decode(file, 0L, sink);
@@ -385,7 +375,7 @@ final class Playback implements Runnable {
         } catch (FirstFrameSink.Stop stop) {
             return true;
         } catch (IOException | RuntimeException e) {
-            BiliDisc.LOGGER.info("JCodec cannot decode {} ({}); falling back to ffmpeg", file.getFileName(), describeError(e));
+            BiliDisc.LOGGER.info("JAAD cannot decode {} ({}); falling back to ffmpeg", file.getFileName(), describeError(e));
             return false;
         }
     }
